@@ -384,6 +384,29 @@ run_maintenance() {
 # --- Index process cleanup ---
 
 INDEX_PIDFILE="$MEMSEARCH_DIR/.index.pid"
+INDEX_LOCKDIR="$MEMSEARCH_DIR/.index.lock"
+
+index_is_running() {
+  if [ -f "$INDEX_PIDFILE" ]; then
+    local pid
+    pid=$(cat "$INDEX_PIDFILE" 2>/dev/null || true)
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+      return 0
+    fi
+    rm -f "$INDEX_PIDFILE"
+  fi
+
+  local orphans
+  orphans=$(pgrep -f "memsearch index $MEMORY_DIR" 2>/dev/null || true)
+  [ -n "$orphans" ]
+}
+
+cleanup_stale_index_pid() {
+  index_is_running >/dev/null 2>&1 || true
+  if [ -d "$INDEX_LOCKDIR" ]; then
+    rmdir "$INDEX_LOCKDIR" 2>/dev/null || true
+  fi
+}
 
 # Kill any previously spawned background index processes for this project.
 # Also sweeps orphaned milvus_lite processes, which outlive `memsearch index`
@@ -430,6 +453,34 @@ kill_orphaned_index() {
 # --- Watch singleton management ---
 
 WATCH_PIDFILE="$MEMSEARCH_DIR/.watch.pid"
+
+start_background_index() {
+  # Skip in child claude -p processes to avoid recursive hook/index work.
+  if [ "${MEMSEARCH_NO_WATCH:-}" = "1" ]; then
+    return 0
+  fi
+  if [ -z "$MEMSEARCH_CMD" ]; then
+    return 0
+  fi
+  ensure_memory_dir
+
+  # Claude Code may fire SessionEnd before the watch debounce indexes the
+  # final memory. Start at most one fallback index, without killing active work.
+  if index_is_running; then
+    return 0
+  fi
+
+  if [ -d "$INDEX_LOCKDIR" ]; then
+    rmdir "$INDEX_LOCKDIR" 2>/dev/null || return 0
+  fi
+  mkdir "$INDEX_LOCKDIR" 2>/dev/null || return 0
+
+  (
+    trap 'rm -rf "$INDEX_LOCKDIR" "$INDEX_PIDFILE" 2>/dev/null || true' EXIT
+    run_memsearch index "$MEMORY_DIR" >/dev/null
+  ) </dev/null >/dev/null 2>&1 &
+  echo $! > "$INDEX_PIDFILE"
+}
 
 # Kill a process and its entire process group to avoid orphans
 _kill_tree() {

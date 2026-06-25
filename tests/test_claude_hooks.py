@@ -2186,3 +2186,98 @@ def test_version_gt_orders_supported_versions(common_sh: str) -> None:
     got = result.stdout.split()
     want = ["gt" if expected else "not" for _, _, expected in cases]
     assert got == want, [(c, g, w) for c, g, w in zip(cases, got, want, strict=True) if g != w]
+
+
+CLAUDE_COMMON = Path("plugins/claude-code/hooks/common.sh")
+CLAUDE_SESSION_END = Path("plugins/claude-code/hooks/session-end.sh")
+CLAUDE_STOP = Path("plugins/claude-code/hooks/stop.sh")
+
+
+def _run_claude_common_function(
+    tmp_path: Path, function_body: str, log_file: Path
+) -> subprocess.CompletedProcess[str]:
+    project = tmp_path / "project"
+    project.mkdir()
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    home = tmp_path / "home"
+    home.mkdir()
+
+    _write_executable(
+        fake_bin / "memsearch",
+        """#!/usr/bin/env bash
+set -euo pipefail
+if [ "${1:-}" = "config" ] && [ "${2:-}" = "get" ]; then
+  exit 0
+fi
+if [ "${1:-}" = "index" ]; then
+  echo "$$ $*" >> "$MEMSEARCH_FAKE_INDEX_LOG"
+  sleep 5
+fi
+""",
+    )
+
+    script = f"""
+set -euo pipefail
+SCRIPT_DIR="{Path("plugins/claude-code/hooks").resolve()}"
+source "{CLAUDE_COMMON.resolve()}"
+{function_body}
+"""
+    env = {
+        **os.environ,
+        "CLAUDE_PROJECT_DIR": str(project),
+        "HOME": str(home),
+        "MEMSEARCH_FAKE_INDEX_LOG": str(log_file),
+        "MILVUS_URI": "http://localhost:19530",
+        "PATH": f"{fake_bin}:/usr/bin:/bin:/usr/sbin:/sbin",
+    }
+    return subprocess.run(
+        ["bash", "-c", script],
+        cwd=project,
+        check=True,
+        capture_output=True,
+        input="{}",
+        text=True,
+        env=env,
+    )
+
+
+def test_claude_stop_hook_uses_server_only_singleton_background_index() -> None:
+    source = CLAUDE_STOP.read_text(encoding="utf-8")
+
+    assert "start_background_index" in source
+    assert '[[ "$_uri" == http* ]]' in source
+    assert 'run_memsearch index "$MEMORY_DIR"' not in source
+    assert "kill_orphaned_index" not in source
+
+
+def test_claude_session_end_preserves_background_index() -> None:
+    source = CLAUDE_SESSION_END.read_text(encoding="utf-8")
+
+    assert "cleanup_stale_index_pid" in source
+    assert "kill_orphaned_index" not in source
+
+
+def test_claude_background_index_is_singleton(tmp_path: Path) -> None:
+    log_file = tmp_path / "index.log"
+    result = _run_claude_common_function(
+        tmp_path,
+        """
+start_background_index
+start_background_index
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  [ -s "$MEMSEARCH_FAKE_INDEX_LOG" ] && break
+  sleep 0.1
+done
+cat "$INDEX_PIDFILE"
+""",
+        log_file,
+    )
+
+    pid = int(result.stdout.strip())
+    try:
+        lines = log_file.read_text(encoding="utf-8").splitlines()
+        assert len(lines) == 1
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGTERM)

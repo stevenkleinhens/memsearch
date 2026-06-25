@@ -7,6 +7,6 @@ source "$SCRIPT_DIR/common.sh"
 ( run_maintenance ) </dev/null &>/dev/null &
 
 stop_watch
-kill_orphaned_index
+cleanup_stale_index_pid
 
 exit 0

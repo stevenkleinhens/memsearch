@@ -210,13 +210,12 @@ fi
   echo ""
 } >> "$MEMORY_FILE"
 
-# Server mode indexes immediately instead of relying on the watch debounce.
-# Lite mode keeps the SessionStart one-shot index: restarting it after every
-# turn can permanently starve a slow index before it completes.
+# Server mode indexes in the background instead of relying on the watch
+# debounce. Lite mode keeps the SessionStart one-shot index: restarting it
+# after every turn can permanently starve a slow index before it completes.
 _uri="${MILVUS_URI:-$(_memsearch config get milvus.uri 2>/dev/null || echo "")}"
 if [[ "$_uri" == http* ]] || [[ "$_uri" == tcp* ]]; then
-  kill_orphaned_index
-  run_memsearch index "$MEMORY_DIR"
+  start_background_index
 fi
 
 echo '{}'
