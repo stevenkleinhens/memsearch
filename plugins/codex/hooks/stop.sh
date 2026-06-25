@@ -5,6 +5,12 @@
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+# Codex Desktop can invoke hooks with a sparse locale. Keep all Python and
+# shell text paths in UTF-8 so German text and smart quotes survive fallback
+# memory capture.
+export LC_CTYPE="${LC_CTYPE:-UTF-8}"
+export PYTHONIOENCODING="${PYTHONIOENCODING:-utf-8}"
+
 _required_env_var() {
   case "$1" in
     openai) echo "OPENAI_API_KEY" ;;
@@ -170,24 +176,10 @@ ${CONTENT}"
   fi
 
   if [ -z "$SUMMARY" ]; then
-    if [ -n "$LAST_MSG" ] && [ -n "$USER_QUESTION" ]; then
-      local TRUNCATED_MSG
-      TRUNCATED_MSG=$(printf '%s' "$LAST_MSG" | _truncate_chars 800)
-      if [ ${#LAST_MSG} -gt 800 ]; then
-        TRUNCATED_MSG="${TRUNCATED_MSG}..."
-      fi
-      SUMMARY="- User asked: ${USER_QUESTION}
-- Codex: ${TRUNCATED_MSG}"
-    elif [ -n "$LAST_MSG" ]; then
-      local TRUNCATED_MSG
-      TRUNCATED_MSG=$(printf '%s' "$LAST_MSG" | _truncate_chars 800)
-      if [ ${#LAST_MSG} -gt 800 ]; then
-        TRUNCATED_MSG="${TRUNCATED_MSG}..."
-      fi
-      SUMMARY="- Codex: ${TRUNCATED_MSG}"
-    else
-      SUMMARY="$CONTENT"
-    fi
+    # Desktop/IDE hook payloads can make the native summarizer unavailable.
+    # Preserve the prepared full exchange instead of silently writing an
+    # 800-byte excerpt that looks like a complete memory.
+    SUMMARY="$CONTENT"
   fi
 
   {
@@ -202,8 +194,7 @@ ${CONTENT}"
   local _uri
   _uri="${MILVUS_URI:-$(_memsearch config get milvus.uri 2>/dev/null || echo "")}"
   if [[ "$_uri" == http* ]] || [[ "$_uri" == tcp* ]]; then
-    kill_orphaned_index
-    run_memsearch index "$MEMORY_DIR" >/dev/null
+    start_background_index
   fi
 
   run_maintenance
@@ -269,14 +260,15 @@ fi
 
 # Extract user question and last assistant message before going async
 LAST_MSG=$(_json_val "$INPUT" "last_assistant_message" "")
-# Cap before it flows into sys.argv of the work-file Python payload.
-# Unbounded transcripts risk ARG_MAX overflow on execve; the worker only
-# ever uses the first 800 chars of LAST_MSG as a fallback summary anyway.
+# Cap hook-provided LAST_MSG before it flows into sys.argv of the work-file
+# Python payload. When a rollout is available, this value is replaced below by
+# the UTF-8 final answer parsed from the original transcript.
 if [ ${#LAST_MSG} -gt 4000 ]; then
   LAST_MSG="$(printf '%s' "$LAST_MSG" | _truncate_chars 4000)...(truncated)"
 fi
 USER_QUESTION=""
 PARSED=""
+ROLLOUT_EXCHANGE=""
 
 if [ -n "$TRANSCRIPT_PATH" ] && [ -f "$TRANSCRIPT_PATH" ]; then
   LINE_COUNT=$(wc -l < "$TRANSCRIPT_PATH" 2>/dev/null || echo "0")
@@ -309,6 +301,67 @@ print(first_line)
   # files as soon as the hook completes, so the detached worker should work
   # from cached content instead of reopening the transcript path later.
   PARSED=$("$SCRIPT_DIR/../scripts/parse-rollout.sh" "$TRANSCRIPT_PATH" 2>/dev/null || true)
+
+  # Prefer the original rollout over hook-provided last_assistant_message. This
+  # is more reliable in Codex Desktop/IDE, where the Stop hook payload may be
+  # truncated or mojibake-encoded even though the rollout JSONL is correct.
+  ROLLOUT_EXCHANGE=$(python3 - "$TRANSCRIPT_PATH" <<'PY' 2>/dev/null || true
+import json
+import sys
+
+last_user = ""
+last_assistant = ""
+completed_assistant = ""
+
+with open(sys.argv[1], encoding="utf-8", errors="replace") as f:
+    for line in f:
+        try:
+            obj = json.loads(line)
+        except Exception:
+            continue
+
+        if obj.get("type") == "event_msg":
+            payload = obj.get("payload", {})
+            kind = payload.get("type")
+            if kind == "user_message":
+                msg = (payload.get("message") or "").strip()
+                if msg:
+                    last_user = msg
+                    last_assistant = ""
+                    completed_assistant = ""
+            elif kind == "agent_message":
+                msg = (payload.get("message") or "").strip()
+                if msg and payload.get("phase") == "final_answer":
+                    last_assistant = msg
+            elif kind == "task_complete":
+                msg = (payload.get("last_agent_message") or "").strip()
+                if msg:
+                    completed_assistant = msg
+
+        elif obj.get("type") == "response_item":
+            payload = obj.get("payload", {})
+            if payload.get("type") == "message" and payload.get("role") == "assistant":
+                parts = []
+                for item in payload.get("content", []):
+                    if item.get("type") == "output_text":
+                        text = item.get("text") or ""
+                        if text:
+                            parts.append(text)
+                if parts:
+                    last_assistant = "\n".join(parts).strip()
+
+assistant = completed_assistant or last_assistant
+print(json.dumps({"user": last_user, "assistant": assistant}, ensure_ascii=False))
+PY
+)
+  ROLLOUT_USER=$(_json_val "$ROLLOUT_EXCHANGE" "user" "")
+  ROLLOUT_LAST_MSG=$(_json_val "$ROLLOUT_EXCHANGE" "assistant" "")
+  if [ -n "$ROLLOUT_USER" ]; then
+    USER_QUESTION="$ROLLOUT_USER"
+  fi
+  if [ -n "$ROLLOUT_LAST_MSG" ]; then
+    LAST_MSG="$ROLLOUT_LAST_MSG"
+  fi
 fi
 
 if [ -z "$USER_QUESTION" ]; then
@@ -349,7 +402,7 @@ if [ ${#CONTENT} -gt "$MAX_CONTENT_CHARS" ]; then
   CONTENT="$(printf '%s' "$CONTENT" | _truncate_chars "$MAX_CONTENT_CHARS")...(truncated)"
 fi
 
-WORK_FILE="$(mktemp "${TMPDIR:-/tmp}/memsearch-stop.XXXXXX.json")"
+WORK_FILE="$(mktemp "${TMPDIR:-/tmp}/memsearch-stop.XXXXXX")"
 python3 - "$WORK_FILE" "$NOW" "$MEMORY_FILE" "$SESSION_ID" "$TRANSCRIPT_PATH" "$CONTENT" "$USER_QUESTION" "$LAST_MSG" <<'PY'
 from pathlib import Path
 import json
@@ -364,7 +417,7 @@ payload = {
     "user_question": sys.argv[7],
     "last_msg": sys.argv[8],
 }
-Path(sys.argv[1]).write_text(json.dumps(payload))
+Path(sys.argv[1]).write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
 PY
 
 echo '{}'

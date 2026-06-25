@@ -122,6 +122,9 @@ SKILL_HINT=$(skill_candidate_hint || true)
 if [ -n "$SKILL_HINT" ]; then
   status+=" | ${SKILL_HINT}"
 fi
+if [ "${MEMSEARCH_CANONICALIZED_FROM_DOCUMENTS_CODEX:-0}" = "1" ]; then
+  status+=" | WARNING: Codex cwd under Documents/Codex; MemSearch redirected to ${MEMSEARCH_DIR}"
+fi
 
 # Build collection description: "<project_basename> | <provider>/<model>"
 PROJECT_BASENAME=$(basename "$PROJECT_DIR")

@@ -8,12 +8,15 @@ from pathlib import Path
 SCRIPT = Path("plugins/codex/hooks/stop.sh")
 
 
-def test_codex_stop_worker_fallback_summary_preserves_utf8(tmp_path: Path) -> None:
+def test_codex_stop_worker_fallback_preserves_full_content_utf8(tmp_path: Path) -> None:
     memory_dir = tmp_path / ".memsearch" / "memory"
     memory_dir.mkdir(parents=True)
     memory_file = memory_dir / "2026-06-01.md"
     work_file = tmp_path / "work.json"
     long_cyrillic_message = "Привет мир, проверяем безопасную обрезку UTF-8. " * 120
+    fallback_content = f"""=== Final exchange, authoritative for outcome ===
+[User]: как поправить?
+[Codex final]: {long_cyrillic_message}"""
 
     work_file.write_text(
         json.dumps(
@@ -22,7 +25,7 @@ def test_codex_stop_worker_fallback_summary_preserves_utf8(tmp_path: Path) -> No
                 "memory_file": str(memory_file),
                 "session_id": "test-session",
                 "transcript_path": str(tmp_path / "rollout.jsonl"),
-                "content": "fallback content",
+                "content": fallback_content,
                 "user_question": "как поправить?",
                 "last_msg": long_cyrillic_message,
             }
@@ -51,6 +54,6 @@ def test_codex_stop_worker_fallback_summary_preserves_utf8(tmp_path: Path) -> No
     subprocess.run(["bash", str(SCRIPT), "--worker", str(work_file)], check=True, env=env)
 
     content = memory_file.read_text(encoding="utf-8")
-    assert "- User asked: как поправить?" in content
-    assert "- Codex: Привет мир" in content
-    assert "..." in content
+    assert "[User]: как поправить?" in content
+    assert "[Codex final]: Привет мир" in content
+    assert long_cyrillic_message in content

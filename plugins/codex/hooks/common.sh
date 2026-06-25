@@ -276,14 +276,43 @@ case "$PROJECT_DIR" in
   *) PROJECT_DIR="$(pwd)/$PROJECT_DIR" ;;
 esac
 
+_MEMSEARCH_DIR_EXPLICIT="${MEMSEARCH_DIR:+true}"
+
 _GIT_ROOT="$(git -C "$PROJECT_DIR" rev-parse --show-toplevel 2>/dev/null || echo "")"
 if [ -n "$_GIT_ROOT" ]; then
   PROJECT_DIR="$_GIT_ROOT"
 fi
 
+MEMSEARCH_DOCUMENTS_CODEX_ROOT="${MEMSEARCH_DOCUMENTS_CODEX_ROOT:-/Users/skleinhens/Documents/Codex}"
+MEMSEARCH_CANONICAL_SESSIONS_ROOT="${MEMSEARCH_CANONICAL_SESSIONS_ROOT:-/Users/skleinhens/Agents/Codex/Sessions}"
+MEMSEARCH_CANONICAL_SCRATCH_ROOT="${MEMSEARCH_CANONICAL_SCRATCH_ROOT:-/Users/skleinhens/Agents/Codex/Scratch}"
+MEMSEARCH_ORIGINAL_PROJECT_DIR="$PROJECT_DIR"
+MEMSEARCH_CANONICALIZED_FROM_DOCUMENTS_CODEX=0
+
+# Codex Desktop may still create projectless workspaces under Documents/Codex.
+# Do not write MemSearch state there; mirror the relative session path under
+# the canonical Agents/Codex/Sessions tree instead. This is a deny-rule for the
+# one forbidden prefix, not a whitelist of all valid MemSearch locations.
+case "$PROJECT_DIR" in
+  "$MEMSEARCH_DOCUMENTS_CODEX_ROOT")
+    if [ "$_MEMSEARCH_DIR_EXPLICIT" != "true" ]; then
+      PROJECT_DIR="${MEMSEARCH_CANONICAL_SCRATCH_ROOT%/}/documents-codex-root"
+      MEMSEARCH_CANONICALIZED_FROM_DOCUMENTS_CODEX=1
+    fi
+    ;;
+  "$MEMSEARCH_DOCUMENTS_CODEX_ROOT"/*)
+    if [ "$_MEMSEARCH_DIR_EXPLICIT" != "true" ]; then
+      _MEMSEARCH_REL="${PROJECT_DIR#${MEMSEARCH_DOCUMENTS_CODEX_ROOT}/}"
+      if [ -n "$_MEMSEARCH_REL" ] && [ "$_MEMSEARCH_REL" != "$PROJECT_DIR" ]; then
+        PROJECT_DIR="${MEMSEARCH_CANONICAL_SESSIONS_ROOT%/}/$_MEMSEARCH_REL"
+        MEMSEARCH_CANONICALIZED_FROM_DOCUMENTS_CODEX=1
+      fi
+    fi
+    ;;
+esac
+
 # When MEMSEARCH_DIR is explicitly set, use global scope (shared dir + collection).
 # Otherwise, default to per-project isolation.
-_MEMSEARCH_DIR_EXPLICIT="${MEMSEARCH_DIR:+true}"
 MEMSEARCH_DIR="${MEMSEARCH_DIR:-${PROJECT_DIR}/.memsearch}"
 MEMORY_DIR="$MEMSEARCH_DIR/memory"
 
@@ -383,6 +412,22 @@ run_maintenance() {
 # --- Index process cleanup ---
 
 INDEX_PIDFILE="$MEMSEARCH_DIR/.index.pid"
+INDEX_LOCKDIR="$MEMSEARCH_DIR/.index.lock"
+
+index_is_running() {
+  if [ -f "$INDEX_PIDFILE" ]; then
+    local pid
+    pid=$(cat "$INDEX_PIDFILE" 2>/dev/null || true)
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+      return 0
+    fi
+    rm -f "$INDEX_PIDFILE"
+  fi
+
+  local orphans
+  orphans=$(pgrep -f "memsearch index $MEMORY_DIR" 2>/dev/null || true)
+  [ -n "$orphans" ]
+}
 
 # Kill any previously spawned background index processes for this project.
 # Also sweeps orphaned milvus_lite processes.
@@ -423,6 +468,51 @@ kill_orphaned_index() {
 # --- Watch singleton management ---
 
 WATCH_PIDFILE="$MEMSEARCH_DIR/.watch.pid"
+
+watch_is_running() {
+  if [ -f "$WATCH_PIDFILE" ]; then
+    local pid
+    pid=$(cat "$WATCH_PIDFILE" 2>/dev/null || true)
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+      return 0
+    fi
+    rm -f "$WATCH_PIDFILE"
+  fi
+
+  local orphans
+  orphans=$(pgrep -f "memsearch watch $MEMORY_DIR" 2>/dev/null || true)
+  [ -n "$orphans" ]
+}
+
+start_background_index() {
+  if [ "${MEMSEARCH_NO_WATCH:-}" = "1" ]; then
+    return 0
+  fi
+  if ! memsearch_available; then
+    return 0
+  fi
+  ensure_memory_dir
+
+  # The watch process is responsible for indexing new stop-hook memories.
+  # Only fall back to a one-at-a-time background index when no watch is alive.
+  if watch_is_running; then
+    return 0
+  fi
+  if index_is_running; then
+    return 0
+  fi
+
+  if [ -d "$INDEX_LOCKDIR" ]; then
+    rmdir "$INDEX_LOCKDIR" 2>/dev/null || return 0
+  fi
+  mkdir "$INDEX_LOCKDIR" 2>/dev/null || return 0
+
+  (
+    trap 'rm -rf "$INDEX_LOCKDIR" "$INDEX_PIDFILE" 2>/dev/null || true' EXIT
+    run_memsearch index "$MEMORY_DIR" >/dev/null
+  ) </dev/null >/dev/null 2>&1 &
+  echo $! > "$INDEX_PIDFILE"
+}
 
 # Kill a process and its entire process group to avoid orphans
 _kill_tree() {
