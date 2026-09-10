@@ -935,8 +935,8 @@ echo "- User discussed a macOS stop hook regression."
     ("milvus_uri", "expected_index_calls", "expected_pgrep_calls"),
     [
         ("/tmp/memsearch-lite.db", 0, 0),
-        ("http://127.0.0.1:19530", 1, 2),
-        ("tcp://127.0.0.1:19530", 1, 2),
+        ("http://127.0.0.1:19530", 1, 1),
+        ("tcp://127.0.0.1:19530", 1, 1),
     ],
     ids=["lite", "http-server", "tcp-server"],
 )
@@ -1012,6 +1012,18 @@ exit 1
         check=True,
     )
 
+    if expected_index_calls:
+        assert _wait_for(
+            lambda: call_log.exists()
+            and len(
+                [
+                    call
+                    for call in call_log.read_text(encoding="utf-8").splitlines()
+                    if call.startswith("index ")
+                ]
+            )
+            == expected_index_calls
+        )
     calls = call_log.read_text(encoding="utf-8").splitlines()
     pgrep_calls = pgrep_log.read_text(encoding="utf-8").splitlines() if pgrep_log.exists() else []
     assert result.stdout.strip() == "{}"
@@ -1677,8 +1689,10 @@ def test_session_start_and_data_commands_are_scoped_to_host_project(
     )
     assert data.stdout == f"{outside}|{outside}"
 
+    background_command = "watch" if platform == "claude-code" else "index"
     assert _wait_for(
-        lambda: call_log.exists() and "|watch " in call_log.read_text(encoding="utf-8"),
+        lambda: call_log.exists()
+        and f"|{background_command} " in call_log.read_text(encoding="utf-8"),
         timeout=5.0,
     )
     calls = call_log.read_text(encoding="utf-8").splitlines()
@@ -1687,7 +1701,7 @@ def test_session_start_and_data_commands_are_scoped_to_host_project(
     assert any("|config " in call for call in calls)
     assert any("|search query --collection explicit_collection " in call for call in calls)
     assert any(" --default-collection " in call for call in calls if "|search " in call)
-    assert any("|watch " in call for call in calls)
+    assert any(f"|{background_command} " in call for call in calls)
 
 
 @pytest.mark.parametrize(
@@ -2281,3 +2295,11 @@ cat "$INDEX_PIDFILE"
     finally:
         with contextlib.suppress(ProcessLookupError):
             os.kill(pid, signal.SIGTERM)
+
+
+def test_codex_session_start_uses_bounded_server_index_without_watch() -> None:
+    source = Path("plugins/codex/hooks/session-start.sh").read_text(encoding="utf-8")
+
+    assert "start_background_index" in source
+    assert "stop_watch" in source
+    assert "\nstart_watch\n" not in source

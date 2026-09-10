@@ -151,12 +151,15 @@ if [ "$CORE_COMPATIBLE" != true ] || [ "$KEY_MISSING" = true ]; then
   exit 0
 fi
 
-# Start memsearch watch (Server mode) or do one-time index (Lite mode).
-start_watch
-
-# Lite mode: one-time index since watch is not running.
-# Runs in background subshell to avoid blocking the hook.
-if [[ "$MILVUS_URI" != http* ]] && [[ "$MILVUS_URI" != tcp* ]]; then
+# Codex has no reliable SessionEnd event. A persistent watcher would therefore
+# survive finished sessions, one per worktree. In Server mode, clear any older
+# watcher for this project and use the bounded one-time background index instead.
+if [[ "$MILVUS_URI" == http* ]] || [[ "$MILVUS_URI" == tcp* ]]; then
+  stop_watch
+  start_background_index
+else
+  # Lite mode: one-time index since watch is not running.
+  # Runs in background subshell to avoid blocking the hook.
   kill_orphaned_index
   (
     _index_args=("$MEMORY_DIR")
