@@ -283,34 +283,6 @@ if [ -n "$_GIT_ROOT" ]; then
   PROJECT_DIR="$_GIT_ROOT"
 fi
 
-MEMSEARCH_DOCUMENTS_CODEX_ROOT="${MEMSEARCH_DOCUMENTS_CODEX_ROOT:-/Users/skleinhens/Documents/Codex}"
-MEMSEARCH_CANONICAL_SESSIONS_ROOT="${MEMSEARCH_CANONICAL_SESSIONS_ROOT:-/Users/skleinhens/Agents/Codex/Sessions}"
-MEMSEARCH_CANONICAL_SCRATCH_ROOT="${MEMSEARCH_CANONICAL_SCRATCH_ROOT:-/Users/skleinhens/Agents/Codex/Scratch}"
-MEMSEARCH_ORIGINAL_PROJECT_DIR="$PROJECT_DIR"
-MEMSEARCH_CANONICALIZED_FROM_DOCUMENTS_CODEX=0
-
-# Codex Desktop may still create projectless workspaces under Documents/Codex.
-# Do not write MemSearch state there; mirror the relative session path under
-# the canonical Agents/Codex/Sessions tree instead. This is a deny-rule for the
-# one forbidden prefix, not a whitelist of all valid MemSearch locations.
-case "$PROJECT_DIR" in
-  "$MEMSEARCH_DOCUMENTS_CODEX_ROOT")
-    if [ "$_MEMSEARCH_DIR_EXPLICIT" != "true" ]; then
-      PROJECT_DIR="${MEMSEARCH_CANONICAL_SCRATCH_ROOT%/}/documents-codex-root"
-      MEMSEARCH_CANONICALIZED_FROM_DOCUMENTS_CODEX=1
-    fi
-    ;;
-  "$MEMSEARCH_DOCUMENTS_CODEX_ROOT"/*)
-    if [ "$_MEMSEARCH_DIR_EXPLICIT" != "true" ]; then
-      _MEMSEARCH_REL="${PROJECT_DIR#${MEMSEARCH_DOCUMENTS_CODEX_ROOT}/}"
-      if [ -n "$_MEMSEARCH_REL" ] && [ "$_MEMSEARCH_REL" != "$PROJECT_DIR" ]; then
-        PROJECT_DIR="${MEMSEARCH_CANONICAL_SESSIONS_ROOT%/}/$_MEMSEARCH_REL"
-        MEMSEARCH_CANONICALIZED_FROM_DOCUMENTS_CODEX=1
-      fi
-    fi
-    ;;
-esac
-
 # When MEMSEARCH_DIR is explicitly set, use global scope (shared dir + collection).
 # Otherwise, default to per-project isolation.
 MEMSEARCH_DIR="${MEMSEARCH_DIR:-${PROJECT_DIR}/.memsearch}"
